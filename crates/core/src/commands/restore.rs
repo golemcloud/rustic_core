@@ -543,6 +543,7 @@ pub(crate) fn set_metadata(
             "setting User/Group failed.",
         )?,
     }
+    #[cfg(not(windows))]
     check(
         dest.set_permission(path, node),
         "The restore cannot set the permissions of `{path}`.",
@@ -557,7 +558,15 @@ pub(crate) fn set_metadata(
         dest.set_times(path, &node.meta),
         "The restore cannot set the times of `{path}`.",
         "setting file times failed.",
-    )
+    )?;
+    // Windows refuses the write-access open for setting times after the file is readonly.
+    #[cfg(windows)]
+    check(
+        dest.set_permission(path, node),
+        "The restore cannot set the permissions of `{path}`.",
+        "chmod failed.",
+    )?;
+    Ok(())
 }
 
 struct PackInfo {

@@ -6,6 +6,7 @@ expression: snap
   {
     "name": "empty-file",
     "type": "file",
+    "mode": "[some]",
     "mtime": "[some]",
     "atime": "[some]",
     "ctime": "[some]",
@@ -14,6 +15,7 @@ expression: snap
   {
     "name": "testfile",
     "type": "file",
+    "mode": "[some]",
     "mtime": "[some]",
     "atime": "[some]",
     "ctime": "[some]",
@@ -25,6 +27,7 @@ expression: snap
   {
     "name": "testfile-hardlink",
     "type": "file",
+    "mode": "[some]",
     "mtime": "[some]",
     "atime": "[some]",
     "ctime": "[some]",
@@ -37,6 +40,7 @@ expression: snap
     "name": "testfile-symlink",
     "type": "symlink",
     "linktarget": "testfile",
+    "mode": "[some]",
     "mtime": "[some]",
     "atime": "[some]",
     "ctime": "[some]",

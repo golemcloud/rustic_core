@@ -124,7 +124,6 @@ pub enum LocalDestinationErrorKind {
     /// reading exact length of file contents failed: `{0:?}`
     ReadingExactLengthOfFileFailed(std::io::Error),
     /// setting file permissions failed: `{0:?}`
-    #[cfg(not(windows))]
     SettingFilePermissionsFailed(std::io::Error),
     /// failed to symlink target `{linktarget:?}` from `{filename:?}` with `{source:?}`
     #[cfg(not(windows))]
@@ -426,7 +425,6 @@ impl LocalDestination {
     }
 
     #[cfg(windows)]
-    // TODO: Windows support
     /// Set permissions for `item` (relative to the base path) from `node`
     ///
     /// # Arguments
@@ -437,12 +435,24 @@ impl LocalDestination {
     /// # Errors
     ///
     /// * If the permissions could not be set.
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
     pub(crate) fn set_permission(
         &self,
-        _item: impl AsRef<Path>,
-        _node: &Node,
+        item: impl AsRef<Path>,
+        node: &Node,
     ) -> LocalDestinationResult<()> {
+        if node.is_symlink() {
+            return Ok(());
+        }
+
+        if let Some(mode) = node.meta.mode {
+            let filename = self.path(item);
+            let mut permissions = fs::metadata(&filename)
+                .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?
+                .permissions();
+            permissions.set_readonly(mode & 0o222 == 0);
+            fs::set_permissions(filename, permissions)
+                .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?;
+        }
         Ok(())
     }
 
