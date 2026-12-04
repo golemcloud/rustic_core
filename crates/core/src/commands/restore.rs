@@ -87,8 +87,9 @@ pub struct RestoreOptions {
     /// namespace is an error with this option.
     ///
     /// If the restore cannot find the ID of a user or group name, it uses the saved numeric ID, also
-    /// with this option. On Windows, the restore sets only the times. On OpenBSD, the restore does not set
-    /// extended attributes.
+    /// with this option. On Windows, the restore sets the times and the read-only attribute of files
+    /// and directories, but not ownership, symlink permissions or extended attributes. On OpenBSD,
+    /// the restore does not set extended attributes.
     #[cfg_attr(feature = "clap", clap(long))]
     pub fail_on_metadata_error: bool,
 
@@ -559,7 +560,7 @@ pub(crate) fn set_metadata(
         "The restore cannot set the times of `{path}`.",
         "setting file times failed.",
     )?;
-    // Windows refuses the write-access open for setting times after the file is readonly.
+    // Restore the saved Windows read-only attribute after writing contents and timestamps.
     #[cfg(windows)]
     check(
         dest.set_permission(path, node),
