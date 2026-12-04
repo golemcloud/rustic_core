@@ -15,6 +15,97 @@ use rustic_core::{
 use super::{RepoOpen, TestSource, set_up_repo, tar_gz_testdata};
 
 #[rstest]
+fn test_restore_preserves_readonly_files_and_nested_directory_times(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let source_dir = tempdir()?;
+    let nested = source_dir.path().join("nested");
+    fs::create_dir(&nested)?;
+    let file = nested.join("readonly.txt");
+    fs::write(&file, b"saved contents")?;
+    fs::write(source_dir.path().join("writable.txt"), b"writable")?;
+    let file_permissions = fs::metadata(&file)?.permissions();
+    let directory_permissions = fs::metadata(&nested)?.permissions();
+    let time = filetime::FileTime::from_unix_time(1_700_000_000, 120_000_000);
+    filetime::set_file_mtime(&file, time)?;
+    filetime::set_file_mtime(&nested, time)?;
+    for path in [&file, &nested] {
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions)?;
+    }
+
+    let source = TestSource::new(source_dir);
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let opts = BackupOptions::default().as_path(PathBuf::from("test"));
+    let snapshot = repo.backup(&opts, &source.path_list(), SnapshotFile::default())?;
+    #[cfg(windows)]
+    let snapshots = {
+        fs::set_permissions(&nested, directory_permissions.clone())?;
+        fs::set_permissions(&file, file_permissions.clone())?;
+        fs::write(&file, b"replacement with a different length")?;
+        let later_time = filetime::FileTime::from_unix_time(1_700_000_123, 340_000_000);
+        filetime::set_file_mtime(&file, later_time)?;
+        filetime::set_file_mtime(&nested, later_time)?;
+        let writable = repo.backup(&opts, &source.path_list(), SnapshotFile::default())?;
+        [
+            (snapshot.clone(), b"saved contents".as_slice(), true, time),
+            (snapshot, b"saved contents".as_slice(), true, time),
+            (
+                writable,
+                b"replacement with a different length".as_slice(),
+                false,
+                later_time,
+            ),
+        ]
+    };
+    #[cfg(not(windows))]
+    let snapshots = [(snapshot, b"saved contents".as_slice(), true, time)];
+    let repo = repo.to_indexed()?;
+    let restored = tempdir()?;
+    let destination = LocalDestination::new(restored.path().to_str().unwrap(), true, false)?;
+    let options = RestoreOptions::default()
+        .no_ownership(true)
+        .fail_on_metadata_error(true);
+
+    let restored_root = restored.path().join("test");
+    let restored_directory = restored_root.join("nested");
+    let restored_file = restored_directory.join("readonly.txt");
+    for (snapshot, contents, readonly, time) in snapshots {
+        let node = repo.node_from_snapshot_path(&snapshot.id.to_string(), |_| true)?;
+        let ls = repo.ls(&node, &LsOptions::default())?;
+        let plan = repo.prepare_restore(&options, ls.clone(), &destination, false)?;
+        repo.restore(plan, &options, ls, &destination)?;
+
+        let directory_metadata = fs::metadata(&restored_directory)?;
+        let file_metadata = fs::metadata(&restored_file)?;
+        assert_eq!(fs::read(&restored_file)?, contents);
+        assert_eq!(directory_metadata.permissions().readonly(), readonly);
+        assert_eq!(file_metadata.permissions().readonly(), readonly);
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&directory_metadata),
+            time
+        );
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&file_metadata),
+            time
+        );
+        assert_eq!(fs::read(restored_root.join("writable.txt"))?, b"writable");
+        assert!(
+            !fs::metadata(restored_root.join("writable.txt"))?
+                .permissions()
+                .readonly()
+        );
+    }
+
+    fs::set_permissions(&nested, directory_permissions.clone())?;
+    fs::set_permissions(&file, file_permissions.clone())?;
+    fs::set_permissions(&restored_directory, directory_permissions)?;
+    fs::set_permissions(&restored_file, file_permissions)?;
+    Ok(())
+}
+
+#[rstest]
 #[cfg(not(windows))]
 fn test_restore_preserves_hardlinks(
     tar_gz_testdata: Result<TestSource>,

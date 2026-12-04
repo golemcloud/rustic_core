@@ -10,7 +10,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use filetime::{FileTime, set_symlink_file_times};
+use filetime::FileTime;
+#[cfg(not(windows))]
+use filetime::set_symlink_file_times;
 #[cfg(not(windows))]
 use log::warn;
 #[cfg(not(windows))]
@@ -124,7 +126,6 @@ pub enum LocalDestinationErrorKind {
     /// reading exact length of file contents failed: `{0:?}`
     ReadingExactLengthOfFileFailed(std::io::Error),
     /// setting file permissions failed: `{0:?}`
-    #[cfg(not(windows))]
     SettingFilePermissionsFailed(std::io::Error),
     /// failed to symlink target `{linktarget:?}` from `{filename:?}` with `{source:?}`
     #[cfg(not(windows))]
@@ -310,12 +311,27 @@ impl LocalDestination {
         let filename = self.path(item);
         if let Some(mtime) = meta.mtime {
             let atime = meta.atime.unwrap_or(mtime);
-            set_symlink_file_times(
-                filename,
-                FileTime::from_system_time(atime.into()),
-                FileTime::from_system_time(mtime.into()),
-            )
-            .map_err(LocalDestinationErrorKind::SettingTimeMetadataFailed)?;
+            let atime = FileTime::from_system_time(atime.into());
+            let mtime = FileTime::from_system_time(mtime.into());
+            #[cfg(not(windows))]
+            let result = set_symlink_file_times(filename, atime, mtime);
+            #[cfg(windows)]
+            let result = {
+                use std::os::windows::fs::OpenOptionsExt;
+
+                const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+                const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+                // Timestamp updates need attributes access, not write access to readonly contents.
+                let file = OpenOptions::new()
+                    .access_mode(FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(filename)
+                    .map_err(LocalDestinationErrorKind::SettingTimeMetadataFailed)?;
+                filetime::set_file_handle_times(&file, Some(atime), Some(mtime))
+            };
+            result.map_err(LocalDestinationErrorKind::SettingTimeMetadataFailed)?;
         }
 
         Ok(())
@@ -426,7 +442,6 @@ impl LocalDestination {
     }
 
     #[cfg(windows)]
-    // TODO: Windows support
     /// Set permissions for `item` (relative to the base path) from `node`
     ///
     /// # Arguments
@@ -437,12 +452,24 @@ impl LocalDestination {
     /// # Errors
     ///
     /// * If the permissions could not be set.
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
     pub(crate) fn set_permission(
         &self,
-        _item: impl AsRef<Path>,
-        _node: &Node,
+        item: impl AsRef<Path>,
+        node: &Node,
     ) -> LocalDestinationResult<()> {
+        if node.is_symlink() {
+            return Ok(());
+        }
+
+        if let Some(mode) = node.meta.mode {
+            let filename = self.path(item);
+            let mut permissions = fs::metadata(&filename)
+                .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?
+                .permissions();
+            permissions.set_readonly(mode & 0o222 == 0);
+            fs::set_permissions(filename, permissions)
+                .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?;
+        }
         Ok(())
     }
 
@@ -651,6 +678,22 @@ impl LocalDestination {
             .parent()
             .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
         fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
+
+        #[cfg(windows)]
+        match fs::symlink_metadata(&filename) {
+            Ok(metadata) if metadata.is_file() && metadata.permissions().readonly() => {
+                let mut permissions = metadata.permissions();
+                permissions.set_readonly(false);
+                fs::set_permissions(&filename, permissions)
+                    .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?;
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(LocalDestinationErrorKind::SettingFilePermissionsFailed(
+                    error,
+                ));
+            }
+            _ => {}
+        }
 
         OpenOptions::new()
             .create(true)

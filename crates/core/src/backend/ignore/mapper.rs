@@ -22,6 +22,10 @@ use crate::backend::{
 #[cfg(not(windows))]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
+// Type bits from https://pkg.go.dev/io/fs#ModeType.
+const GO_MODE_DIR: u32 = 0b1000_0000_0000_0000_0000_0000_0000_0000;
+const GO_MODE_SYMLINK: u32 = 0b0000_1000_0000_0000_0000_0000_0000_0000;
+
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -263,8 +267,17 @@ impl LocalSourceSaveOptions {
         (None, None, None, None)
     }
 
-    fn nix_infos(_m: &std::fs::Metadata) -> (Option<u32>, u64, u64) {
-        (None, 0, 0)
+    fn nix_infos(m: &std::fs::Metadata) -> (Option<u32>, u64, u64) {
+        if m.is_symlink() {
+            return (Some(GO_MODE_SYMLINK | 0o777), 0, 0);
+        }
+        let mode = match (m.is_dir(), m.permissions().readonly()) {
+            (false, false) => 0o644,
+            (false, true) => 0o444,
+            (true, false) => GO_MODE_DIR | 0o755,
+            (true, true) => GO_MODE_DIR | 0o555,
+        };
+        (Some(mode), 0, 0)
     }
 
     fn xattrs(_path: &Path) -> IgnoreResult<Vec<ExtendedAttribute>> {
