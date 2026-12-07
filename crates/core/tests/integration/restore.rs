@@ -14,6 +14,138 @@ use rustic_core::{
 
 use super::{RepoOpen, TestSource, set_up_repo, tar_gz_testdata};
 
+#[cfg(windows)]
+#[rstest]
+#[case::readonly_failed_open(true, true)]
+#[case::readonly_contents_replaced(true, false)]
+#[case::writable_control(false, true)]
+fn test_restore_without_saved_mode_preserves_destination_readonly(
+    set_up_repo: Result<RepoOpen>,
+    #[case] readonly: bool,
+    #[case] deny_write_open: bool,
+) -> Result<()> {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+    use rustic_core::{CommandInput, PathList};
+
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let options = BackupOptions::default()
+        .stdin_filename("stream.txt")
+        .stdin_command("cmd /D /C echo stdin replacement".parse::<CommandInput>()?);
+    let snapshot = repo.backup(
+        &options,
+        &PathList::from_string("-")?,
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let file_node =
+        repo.node_from_snapshot_path(&format!("{}:stream.txt", snapshot.id), |_| true)?;
+    assert_eq!(file_node.meta.mode, None);
+
+    let restored = tempdir()?;
+    let file = restored.path().join("stream.txt");
+    fs::write(&file, b"old")?;
+    let original_permissions = fs::metadata(&file)?.permissions();
+    let mut permissions = original_permissions.clone();
+    permissions.set_readonly(readonly);
+    fs::set_permissions(&file, permissions)?;
+    let destination = LocalDestination::new(restored.path().to_str().unwrap(), true, false)?;
+    let options = RestoreOptions::default()
+        .no_ownership(true)
+        .fail_on_metadata_error(true);
+    let node = repo.node_from_snapshot_path(&snapshot.id.to_string(), |_| true)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+
+    if deny_write_open {
+        // Deny content writes, but allow attribute updates, to exercise rollback after clearing readonly.
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        let blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&file)?;
+        let plan = repo.prepare_restore(&options, ls.clone(), &destination, false)?;
+        assert!(
+            repo.restore(plan, &options, ls.clone(), &destination)
+                .is_err()
+        );
+        assert_eq!(fs::read(&file)?, b"old");
+        assert_eq!(fs::metadata(&file)?.permissions().readonly(), readonly);
+        drop(blocker);
+    }
+
+    let plan = repo.prepare_restore(&options, ls.clone(), &destination, false)?;
+    repo.restore(plan, &options, ls, &destination)?;
+    assert_eq!(fs::read(&file)?, b"stdin replacement\r\n");
+    assert_eq!(fs::metadata(&file)?.permissions().readonly(), readonly);
+
+    fs::set_permissions(file, original_permissions)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[rstest]
+fn test_restore_parallel_chunks_preserves_readonly(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::num::NonZeroUsize;
+
+    use rustic_core::{CommandInput, PathList};
+
+    let source_dir = tempdir()?;
+    let file = source_dir.path().join("readonly.bin");
+    let mut state = 0_u64;
+    let contents: Vec<u8> = (0..16 * 1024 * 1024)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            b'a' + state.to_le_bytes()[7] % 26
+        })
+        .collect();
+    fs::write(&file, &contents)?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let options = BackupOptions::default()
+        .stdin_filename("readonly.bin")
+        .stdin_command(CommandInput::from(vec![
+            "cmd".into(),
+            "/D".into(),
+            "/C".into(),
+            "type".into(),
+            file.to_str().unwrap().into(),
+        ]));
+    let snapshot = repo.backup(
+        &options,
+        &PathList::from_string("-")?,
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+    let file_node =
+        repo.node_from_snapshot_path(&format!("{}:readonly.bin", snapshot.id), |_| true)?;
+    assert_eq!(file_node.meta.mode, None);
+    assert!(file_node.content.as_ref().unwrap().len() > 1);
+
+    let restored = tempdir()?;
+    let restored_file = restored.path().join("readonly.bin");
+    fs::write(&restored_file, b"old")?;
+    let original_permissions = fs::metadata(&restored_file)?.permissions();
+    let mut readonly = original_permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&restored_file, readonly)?;
+    let destination = LocalDestination::new(restored.path().to_str().unwrap(), true, false)?;
+    let options = RestoreOptions::default()
+        .no_ownership(true)
+        .fail_on_metadata_error(true)
+        .reader_threads(NonZeroUsize::new(4).unwrap());
+    let node = repo.node_from_snapshot_path(&snapshot.id.to_string(), |_| true)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    let plan = repo.prepare_restore(&options, ls.clone(), &destination, false)?;
+    repo.restore(plan, &options, ls, &destination)?;
+    assert_eq!(fs::read(&restored_file)?, contents);
+    assert!(fs::metadata(&restored_file)?.permissions().readonly());
+
+    fs::set_permissions(restored_file, original_permissions)?;
+    Ok(())
+}
+
 #[rstest]
 fn test_restore_preserves_readonly_files_and_nested_directory_times(
     set_up_repo: Result<RepoOpen>,

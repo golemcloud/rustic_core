@@ -1,5 +1,7 @@
 #[cfg(not(windows))]
 use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
 
 use std::{
     collections::BTreeSet,
@@ -117,6 +119,15 @@ pub enum LocalDestinationErrorKind {
     SettingTimeMetadataFailed(std::io::Error),
     /// opening file failed: `{0:?}`
     OpeningFileFailed(std::io::Error),
+    /// opening file failed: `{open:?}`; read-only attribute was left cleared: `{source:?}`
+    #[cfg(windows)]
+    RestoringReadOnlyAfterOpenFailed {
+        open: std::io::Error,
+        source: std::io::Error,
+    },
+    /// read-only attribute of the file was left cleared: `{0:?}`
+    #[cfg(windows)]
+    RestoringReadOnlyFailed(std::io::Error),
     /// setting file length failed: `{0:?}`
     SettingFileLengthFailed(std::io::Error),
     /// can't jump to position in file: `{0:?}`
@@ -165,6 +176,9 @@ pub struct LocalDestination {
     path: PathBuf,
     /// Whether we expect a single file as destination.
     is_file: bool,
+    /// Serialize temporary read-only attribute changes while opening content handles.
+    #[cfg(windows)]
+    write_open_lock: Arc<Mutex<()>>,
 }
 
 impl LocalDestination {
@@ -210,7 +224,12 @@ impl LocalDestination {
             }
         }
 
-        Ok(Self { path, is_file })
+        Ok(Self {
+            path,
+            is_file,
+            #[cfg(windows)]
+            write_open_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     /// Path to the given item (relative to the base path)
@@ -679,31 +698,57 @@ impl LocalDestination {
             .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
         fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
 
+        self.open_write(&filename)?
+            .set_len(size)
+            .map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
+        Ok(())
+    }
+
+    /// Open a content handle without leaving the destination's read-only attribute changed.
+    #[allow(clippy::unused_self)]
+    fn open_write(&self, filename: &Path) -> LocalDestinationResult<File> {
         #[cfg(windows)]
-        match fs::symlink_metadata(&filename) {
+        let _guard = self.write_open_lock.lock().unwrap();
+        #[cfg(windows)]
+        let original_permissions = match fs::symlink_metadata(filename) {
             Ok(metadata) if metadata.is_file() && metadata.permissions().readonly() => {
                 let mut permissions = metadata.permissions();
                 permissions.set_readonly(false);
-                fs::set_permissions(&filename, permissions)
+                fs::set_permissions(filename, permissions)
                     .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?;
+                Some(metadata.permissions())
             }
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(LocalDestinationErrorKind::SettingFilePermissionsFailed(
                     error,
                 ));
             }
-            _ => {}
-        }
+            _ => None,
+        };
 
-        OpenOptions::new()
+        let opened = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(filename)
-            .map_err(LocalDestinationErrorKind::OpeningFileFailed)?
-            .set_len(size)
-            .map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
-        Ok(())
+            .open(filename);
+        #[cfg(windows)]
+        if let Some(permissions) = original_permissions {
+            // Existing write handles keep their access after the read-only attribute is restored.
+            let restored = match &opened {
+                Ok(file) => file.set_permissions(permissions),
+                Err(_) => fs::set_permissions(filename, permissions),
+            };
+            if let Err(restore_error) = restored {
+                return Err(match opened {
+                    Ok(_) => LocalDestinationErrorKind::RestoringReadOnlyFailed(restore_error),
+                    Err(open) => LocalDestinationErrorKind::RestoringReadOnlyAfterOpenFailed {
+                        open,
+                        source: restore_error,
+                    },
+                });
+            }
+        }
+        opened.map_err(LocalDestinationErrorKind::OpeningFileFailed)
     }
 
     #[cfg(windows)]
@@ -917,12 +962,7 @@ impl LocalDestination {
         data: &[u8],
     ) -> LocalDestinationResult<()> {
         let filename = self.path(item);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(filename)
-            .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+        let mut file = self.open_write(&filename)?;
         _ = file
             .seek(SeekFrom::Start(offset))
             .map_err(LocalDestinationErrorKind::CouldNotSeekToPositionInFile)?;
