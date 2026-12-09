@@ -1,12 +1,13 @@
 ---
 source: crates/core/tests/integration.rs
-expression: tree
+expression: snap
 ---
 Tree(
   nodes: [
     {
       "name": "empty-file",
       "type": "file",
+      "mode": "[some]",
       "mtime": "[some]",
       "atime": "[some]",
       "ctime": "[some]",
@@ -15,6 +16,7 @@ Tree(
     {
       "name": "testfile",
       "type": "file",
+      "mode": "[some]",
       "mtime": "[some]",
       "atime": "[some]",
       "ctime": "[some]",
@@ -26,6 +28,7 @@ Tree(
     {
       "name": "testfile-hardlink",
       "type": "file",
+      "mode": "[some]",
       "mtime": "[some]",
       "atime": "[some]",
       "ctime": "[some]",
@@ -38,6 +41,7 @@ Tree(
       "name": "testfile-symlink",
       "type": "symlink",
       "linktarget": "testfile",
+      "mode": "[some]",
       "mtime": "[some]",
       "atime": "[some]",
       "ctime": "[some]",

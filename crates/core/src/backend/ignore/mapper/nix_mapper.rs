@@ -1,4 +1,5 @@
 use {
+    super::{GO_MODE_DIR, GO_MODE_SYMLINK},
     cached::macros::cached,
     log::warn,
     nix::unistd::{Gid, Group, Uid, User},
@@ -7,8 +8,6 @@ use {
 const MODE_PERM: u32 = 0o777; // permission bits
 
 // consts from https://pkg.go.dev/io/fs#ModeType
-const GO_MODE_DIR: u32 = 0b1000_0000_0000_0000_0000_0000_0000_0000;
-const GO_MODE_SYMLINK: u32 = 0b0000_1000_0000_0000_0000_0000_0000_0000;
 const GO_MODE_DEVICE: u32 = 0b0000_0100_0000_0000_0000_0000_0000_0000;
 const GO_MODE_FIFO: u32 = 0b0000_0010_0000_0000_0000_0000_0000_0000;
 const GO_MODE_SOCKET: u32 = 0b0000_0001_0000_0000_0000_0000_0000_0000;
